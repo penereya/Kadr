@@ -314,7 +314,7 @@ pub fn extract_video_frame(
             "-v",
             "error",
             "-ss",
-            &format!("{:.3}", time_secs.max(0.0)),
+            &format!("{:.4}", time_secs.max(0.0)),
             "-i",
         ])
         .arg(path)

@@ -516,6 +516,30 @@ impl VideoEditor {
         }
     }
 
+    fn compute_frame_step_target(
+        current: f64,
+        duration_secs: f64,
+        fps: f64,
+        delta_frames: i32,
+    ) -> f64 {
+        let eff_fps = if fps > 1.0 { fps } else { 30.0 };
+        let step = 1.0 / eff_fps;
+        let dur = duration_secs.max(0.1);
+        let max_time = (dur - step * 0.5).max(0.0);
+        (current + delta_frames as f64 * step).clamp(0.0, max_time)
+    }
+
+    pub fn step_frames(&mut self, delta_frames: i32, ctx: &egui::Context) {
+        self.stop_playback();
+        self.preview_time = Self::compute_frame_step_target(
+            self.preview_time,
+            self.info.duration_secs,
+            self.info.fps,
+            delta_frames,
+        );
+        self.request_frame_async(ctx);
+    }
+
     pub fn seek_by(&mut self, delta_secs: f64, ctx: &egui::Context) {
         let dur = self.info.duration_secs.max(0.1);
         let target = (self.preview_time + delta_secs).clamp(0.0, dur);
@@ -531,16 +555,24 @@ impl VideoEditor {
         if self.confirm_delete_open || ctx.wants_keyboard_input() {
             return;
         }
-        let (toggle, seek_delta, go_home, shift_home, go_end, set_in, set_out, mute, vol_delta, rot_l, rot_r, flip_h, flip_v, del) =
+        let (toggle, seek_delta, frame_delta, go_home, shift_home, go_end, set_in, set_out, mute, vol_delta, rot_l, rot_r, flip_h, flip_v, del) =
             ctx.input(|i| {
                 let no_ctrl = !i.modifiers.ctrl && !i.modifiers.command && !i.modifiers.alt;
                 let step = if i.modifiers.shift { 0.5 } else { 5.0 };
+                let frame_step = if i.modifiers.shift { 10 } else { 1 };
                 let mut seek = 0.0;
                 if no_ctrl && i.key_pressed(egui::Key::ArrowLeft) {
                     seek -= step;
                 }
                 if no_ctrl && i.key_pressed(egui::Key::ArrowRight) {
                     seek += step;
+                }
+                let mut frame_delta = 0;
+                if no_ctrl && i.key_pressed(egui::Key::Comma) {
+                    frame_delta -= frame_step;
+                }
+                if no_ctrl && i.key_pressed(egui::Key::Period) {
+                    frame_delta += frame_step;
                 }
                 let mut vol = 0.0_f32;
                 if no_ctrl && i.key_pressed(egui::Key::ArrowUp) {
@@ -552,6 +584,7 @@ impl VideoEditor {
                 (
                     no_ctrl && i.key_pressed(egui::Key::Space),
                     seek,
+                    frame_delta,
                     no_ctrl && i.key_pressed(egui::Key::Home),
                     i.modifiers.shift,
                     no_ctrl && i.key_pressed(egui::Key::End),
@@ -572,6 +605,9 @@ impl VideoEditor {
         }
         if seek_delta != 0.0 {
             self.seek_by(seek_delta, ctx);
+        }
+        if frame_delta != 0 {
+            self.step_frames(frame_delta, ctx);
         }
         if go_home {
             let target = if shift_home { 0.0 } else { self.trim_start };
@@ -1072,6 +1108,56 @@ impl VideoEditor {
                     }
 
                     let narrow_bar = ui.max_rect().width() < 640.0;
+                    let step_w = if narrow_bar { 28.0 } else { 32.0 };
+                    ui.scope(|ui| {
+                        ui.spacing_mut().item_spacing.x = 3.0;
+                        let prev_btn = egui::Button::new(
+                            egui::RichText::new("◀|")
+                                .size(11.5)
+                                .color(theme::TEXT_PRIMARY),
+                        )
+                        .fill(theme::BG_ELEVATED)
+                        .stroke(Stroke::new(1.0_f32, theme::BORDER))
+                        .rounding(Rounding::same(7.0))
+                        .min_size(Vec2::new(step_w, 28.0));
+
+                        if ui
+                            .add(prev_btn)
+                            .on_hover_text("Назад на 1 кадр (клавиша , / Б)\nShift — назад на 10 кадров")
+                            .clicked()
+                        {
+                            let delta = if ui.ctx().input(|i| i.modifiers.shift) {
+                                -10
+                            } else {
+                                -1
+                            };
+                            self.step_frames(delta, ui.ctx());
+                        }
+
+                        let next_btn = egui::Button::new(
+                            egui::RichText::new("|▶")
+                                .size(11.5)
+                                .color(theme::TEXT_PRIMARY),
+                        )
+                        .fill(theme::BG_ELEVATED)
+                        .stroke(Stroke::new(1.0_f32, theme::BORDER))
+                        .rounding(Rounding::same(7.0))
+                        .min_size(Vec2::new(step_w, 28.0));
+
+                        if ui
+                            .add(next_btn)
+                            .on_hover_text("Вперёд на 1 кадр (клавиша . / Ю)\nShift — вперёд на 10 кадров")
+                            .clicked()
+                        {
+                            let delta = if ui.ctx().input(|i| i.modifiers.shift) {
+                                10
+                            } else {
+                                1
+                            };
+                            self.step_frames(delta, ui.ctx());
+                        }
+                    });
+
                     if self.audio_mode != VideoAudioMode::Mute {
                         ui.add_space(4.0);
                         ui.label(
@@ -1081,7 +1167,7 @@ impl VideoEditor {
                         );
                         let vol_resp = ui
                             .scope(|ui| {
-                                ui.spacing_mut().slider_width = if narrow_bar { 52.0 } else { 78.0 };
+                                ui.spacing_mut().slider_width = if narrow_bar { 46.0 } else { 78.0 };
                                 ui.add(
                                     egui::Slider::new(&mut self.volume_pct, 0.0..=300.0)
                                         .fixed_decimals(0)
@@ -1123,6 +1209,13 @@ impl VideoEditor {
 
                     if ui.max_rect().right() - ui.cursor().left() >= 95.0 {
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            let fps = if self.info.fps > 1.0 {
+                                self.info.fps
+                            } else {
+                                30.0
+                            };
+                            let frame_num = (self.preview_time * fps).round() as u64;
+                            let total_frames = (dur * fps).round() as u64;
                             ui.label(
                                 egui::RichText::new(format!(
                                     "{} / {}",
@@ -1131,7 +1224,11 @@ impl VideoEditor {
                                 ))
                                 .size(12.0)
                                 .color(theme::TEXT_PRIMARY),
-                            );
+                            )
+                            .on_hover_text(format!(
+                                "Кадр {} / {}  •  {:.3} с ({:.0} fps)",
+                                frame_num, total_frames, self.preview_time, fps
+                            ));
                         });
                     }
                 });
@@ -2379,5 +2476,28 @@ mod tests {
         // For 150s @ ~7512 kbps video + 192 kbps audio, estimate should be ~140-150 MB
         let mb = est_high as f64 / (1024.0 * 1024.0);
         assert!(mb > 130.0 && mb < 160.0, "est_high MB = {:.1}", mb);
+    }
+
+    #[test]
+    fn frame_step_advances_and_clamps_within_duration() {
+        let t1 = VideoEditor::compute_frame_step_target(1.0, 10.0, 60.0, 1);
+        assert!((t1 - (1.0 + 1.0 / 60.0)).abs() < 1e-9);
+
+        let t_back = VideoEditor::compute_frame_step_target(t1, 10.0, 60.0, -1);
+        assert!((t_back - 1.0).abs() < 1e-9);
+
+        // Fallback to 30 fps when fps <= 1.0
+        let t_fallback = VideoEditor::compute_frame_step_target(0.0, 10.0, 0.0, 1);
+        assert!((t_fallback - 1.0 / 30.0).abs() < 1e-9);
+
+        // Clamp near 0.0
+        let t_zero = VideoEditor::compute_frame_step_target(0.01, 10.0, 60.0, -5);
+        assert_eq!(t_zero, 0.0);
+
+        // Clamp near end strictly below duration_secs
+        let t_end = VideoEditor::compute_frame_step_target(9.99, 10.0, 60.0, 5);
+        let expected_max = 10.0 - 0.5 / 60.0;
+        assert!((t_end - expected_max).abs() < 1e-9);
+        assert!(t_end < 10.0);
     }
 }
