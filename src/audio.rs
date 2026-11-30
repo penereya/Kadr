@@ -1395,6 +1395,7 @@ fn build_audio_cmd(
 pub fn run_audio_export(
     job: &AudioExportJob,
     progress: Arc<AtomicU32>,
+    cancel: media::ExportCancel,
 ) -> Result<PathBuf, String> {
     let overwrite_in_place = media::is_same_file(&job.input, &job.output);
     let actual_out = if overwrite_in_place {
@@ -1424,19 +1425,23 @@ pub fn run_audio_export(
             &actual_out,
             duration,
             Arc::clone(&progress),
+            &cancel,
         ) {
             Ok(p) => Ok(p),
-            Err(_) => {
+            Err(e) => {
+                if cancel.is_cancelled() {
+                    return Err(e);
+                }
                 let _ = std::fs::remove_file(&actual_out);
                 progress.store(0.0_f32.to_bits(), Ordering::Relaxed);
                 let enc_cmd =
                     build_audio_cmd(job, duration, has_volume_change, fade_in, fade_out, false);
-                media::execute_ffmpeg_with_progress(enc_cmd, &actual_out, duration, progress)
+                media::execute_ffmpeg_with_progress(enc_cmd, &actual_out, duration, progress, &cancel)
             }
         }
     } else {
         let enc_cmd = build_audio_cmd(job, duration, has_volume_change, fade_in, fade_out, false);
-        media::execute_ffmpeg_with_progress(enc_cmd, &actual_out, duration, progress)
+        media::execute_ffmpeg_with_progress(enc_cmd, &actual_out, duration, progress, &cancel)
     };
 
     if overwrite_in_place {

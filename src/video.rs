@@ -1941,8 +1941,9 @@ pub fn compute_target_video_kbps(
 pub fn run_video_export(
     job: &VideoExportJob,
     progress: Arc<AtomicU32>,
+    cancel: media::ExportCancel,
 ) -> Result<VideoExportResult, String> {
-    let saved_path = execute_export_ffmpeg(job, progress)?;
+    let saved_path = execute_export_ffmpeg(job, progress, &cancel)?;
 
     let mut deleted_original = None;
     let mut warning = None;
@@ -1975,6 +1976,7 @@ pub fn run_video_export(
 fn execute_export_ffmpeg(
     job: &VideoExportJob,
     progress: Arc<AtomicU32>,
+    cancel: &media::ExportCancel,
 ) -> Result<PathBuf, String> {
     let overwrite_in_place = media::is_same_file(&job.input, &job.output);
     let actual_out = if overwrite_in_place {
@@ -2002,7 +2004,7 @@ fn execute_export_ffmpeg(
             cmd.args(["-af", &volume_filter]);
         }
         cmd.args(["-c:a", "libmp3lame", "-q:a", "2"]);
-        media::execute_ffmpeg_with_progress(cmd, &actual_out, duration, progress)
+        media::execute_ffmpeg_with_progress(cmd, &actual_out, duration, progress, cancel)
     } else if job.format == VideoFormat::Gif {
         let mut cmd = media::hidden_command("ffmpeg");
         cmd.arg("-y");
@@ -2020,10 +2022,10 @@ fn execute_export_ffmpeg(
         );
         vf_parts.push("fps=12,scale='min(640,iw)':-2:flags=lanczos".to_string());
         cmd.args(["-vf", &vf_parts.join(",")]);
-        media::execute_ffmpeg_with_progress(cmd, &actual_out, duration, progress)
+        media::execute_ffmpeg_with_progress(cmd, &actual_out, duration, progress, cancel)
     } else if job.format == VideoFormat::Webm {
         let cmd = build_webm_cmd(job, duration, has_volume_change, &volume_filter);
-        media::execute_ffmpeg_with_progress(cmd, &actual_out, duration, progress)
+        media::execute_ffmpeg_with_progress(cmd, &actual_out, duration, progress, cancel)
     } else {
         // MP4 / MOV: 1) instant stream-copy when lossless/untransformed, 2) GPU encoder, 3) CPU libx264 fallback
         let can_copy_video = job.quality == VideoQuality::Original
@@ -2041,9 +2043,13 @@ fn execute_export_ffmpeg(
                 &actual_out,
                 duration,
                 Arc::clone(&progress),
+                cancel,
             ) {
                 Ok(p) => Ok(p),
-                Err(_) => {
+                Err(e) => {
+                    if cancel.is_cancelled() {
+                        return Err(e);
+                    }
                     let _ = std::fs::remove_file(&actual_out);
                     progress.store(0.0_f32.to_bits(), Ordering::Relaxed);
                     encode_mp4_with_hw_fallback(
@@ -2053,6 +2059,7 @@ fn execute_export_ffmpeg(
                         &volume_filter,
                         &actual_out,
                         progress,
+                        cancel,
                     )
                 }
             }
@@ -2064,6 +2071,7 @@ fn execute_export_ffmpeg(
                 &volume_filter,
                 &actual_out,
                 progress,
+                cancel,
             )
         }
     };
@@ -2091,6 +2099,7 @@ fn encode_mp4_with_hw_fallback(
     volume_filter: &str,
     actual_out: &Path,
     progress: Arc<AtomicU32>,
+    cancel: &media::ExportCancel,
 ) -> Result<PathBuf, String> {
     if let Some(hw_enc) = media::detect_hw_h264_encoder() {
         let hw_cmd =
@@ -2100,16 +2109,20 @@ fn encode_mp4_with_hw_fallback(
             actual_out,
             duration,
             Arc::clone(&progress),
+            cancel,
         ) {
             Ok(p) => return Ok(p),
-            Err(_) => {
+            Err(e) => {
+                if cancel.is_cancelled() {
+                    return Err(e);
+                }
                 let _ = std::fs::remove_file(actual_out);
                 progress.store(0.0_f32.to_bits(), Ordering::Relaxed);
             }
         }
     }
     let cpu_cmd = build_mp4_encode_cmd(job, duration, has_volume_change, volume_filter, None);
-    media::execute_ffmpeg_with_progress(cpu_cmd, actual_out, duration, progress)
+    media::execute_ffmpeg_with_progress(cpu_cmd, actual_out, duration, progress, cancel)
 }
 
 fn push_mp4_audio_args(

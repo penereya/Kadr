@@ -29,6 +29,7 @@ impl ActiveTab {
 
 enum StatusKind {
     Success(Option<PathBuf>),
+    Info,
     Error,
 }
 
@@ -55,6 +56,7 @@ pub struct KadrApp {
     open_dialog: Option<media::PendingFileDialog>,
     export_rx: Option<Receiver<Result<ExportOutcome, String>>>,
     export_progress: Option<Arc<AtomicU32>>,
+    export_cancel: Option<media::ExportCancel>,
     export_label: Option<String>,
     status: Option<StatusBanner>,
     screenshot_out: Option<PathBuf>,
@@ -134,6 +136,7 @@ impl KadrApp {
             open_dialog: None,
             export_rx: None,
             export_progress: None,
+            export_cancel: None,
             export_label: None,
             status: None,
             screenshot_out: None,
@@ -444,6 +447,11 @@ impl KadrApp {
             if let Ok(result) = rx.try_recv() {
                 self.export_rx = None;
                 self.export_progress = None;
+                let was_cancelled = self
+                    .export_cancel
+                    .take()
+                    .map(|c| c.is_cancelled())
+                    .unwrap_or(false);
                 self.export_label = None;
                 match result {
                     Ok(outcome) => {
@@ -474,10 +482,17 @@ impl KadrApp {
                         });
                     }
                     Err(err) => {
-                        self.status = Some(StatusBanner {
-                            kind: StatusKind::Error,
-                            message: err,
-                        });
+                        if was_cancelled {
+                            self.status = Some(StatusBanner {
+                                kind: StatusKind::Info,
+                                message: "Экспорт отменён".to_string(),
+                            });
+                        } else {
+                            self.status = Some(StatusBanner {
+                                kind: StatusKind::Error,
+                                message: err,
+                            });
+                        }
                     }
                 }
             }
@@ -877,10 +892,21 @@ impl KadrApp {
             .show(ctx, |ui| {
                 ui.horizontal_centered(|ui| {
                     if self.is_busy() {
+                        let cancelling = self
+                            .export_cancel
+                            .as_ref()
+                            .map(|c| c.is_cancelled())
+                            .unwrap_or(false);
                         ui.spinner();
                         ui.add_space(6.0);
                         let label = self.export_label.as_deref().unwrap_or("Обработка...");
-                        if let Some(prog) = &self.export_progress {
+                        if cancelling {
+                            ui.label(
+                                egui::RichText::new("Отмена экспорта...")
+                                    .size(13.0)
+                                    .color(theme::TEXT_SECONDARY),
+                            );
+                        } else if let Some(prog) = &self.export_progress {
                             let p = f32::from_bits(prog.load(Ordering::Relaxed)).clamp(0.0, 1.0);
                             let pct = (p * 100.0).round() as u32;
                             ui.label(
@@ -889,10 +915,11 @@ impl KadrApp {
                                     .color(theme::TEXT_PRIMARY),
                             );
                             ui.add_space(12.0);
+                            let bar_w = (ui.available_width() - 120.0).clamp(90.0, 240.0);
                             ui.add(
                                 egui::ProgressBar::new(p)
                                     .fill(theme::ACCENT)
-                                    .desired_width(240.0),
+                                    .desired_width(bar_w),
                             );
                         } else {
                             ui.label(
@@ -901,9 +928,25 @@ impl KadrApp {
                                     .color(theme::TEXT_PRIMARY),
                             );
                         }
+
+                        if !cancelling {
+                            if let Some(cancel) = self.export_cancel.clone() {
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    if theme::danger_button(ui, "Отменить")
+                                        .on_hover_text(
+                                            "Остановить экспорт (незавершённый файл будет удалён)",
+                                        )
+                                        .clicked()
+                                    {
+                                        cancel.cancel();
+                                    }
+                                });
+                            }
+                        }
                     } else if let Some(banner) = &self.status {
                         let (dot_col, reveal_path) = match &banner.kind {
                             StatusKind::Success(p) => (theme::SUCCESS, p.clone()),
+                            StatusKind::Info => (theme::TEXT_SECONDARY, None),
                             StatusKind::Error => (theme::ERROR, None),
                         };
 
@@ -1170,6 +1213,7 @@ impl eframe::App for KadrApp {
                         if let Some(job) = self.photo.render_inspector(ui, busy) {
                             let (tx, rx) = mpsc::channel();
                             self.export_rx = Some(rx);
+                            self.export_cancel = None;
                             self.export_label = Some("Сохранение фото...".to_string());
                             self.status = None;
                             let ctx_clone = ctx.clone();
@@ -1191,16 +1235,20 @@ impl eframe::App for KadrApp {
                         if let Some(job) = self.video.render_inspector(ui, busy) {
                             let (tx, rx) = mpsc::channel();
                             let prog = Arc::new(AtomicU32::new(0.0_f32.to_bits()));
+                            let cancel = media::ExportCancel::new();
                             self.export_rx = Some(rx);
                             self.export_progress = Some(Arc::clone(&prog));
+                            self.export_cancel = Some(cancel.clone());
                             self.export_label = Some("Экспорт видео...".to_string());
                             self.status = None;
                             let ctx_clone = ctx.clone();
                             std::thread::spawn(move || {
-                                let res = video::run_video_export(&job, prog).map(|r| ExportOutcome {
-                                    saved_path: r.saved_path,
-                                    deleted_original: r.deleted_original,
-                                    warning: r.warning,
+                                let res = video::run_video_export(&job, prog, cancel).map(|r| {
+                                    ExportOutcome {
+                                        saved_path: r.saved_path,
+                                        deleted_original: r.deleted_original,
+                                        warning: r.warning,
+                                    }
                                 });
                                 let _ = tx.send(res);
                                 ctx_clone.request_repaint();
@@ -1212,13 +1260,15 @@ impl eframe::App for KadrApp {
                         if let Some(job) = self.audio.render_inspector(ui, busy) {
                             let (tx, rx) = mpsc::channel();
                             let prog = Arc::new(AtomicU32::new(0.0_f32.to_bits()));
+                            let cancel = media::ExportCancel::new();
                             self.export_rx = Some(rx);
                             self.export_progress = Some(Arc::clone(&prog));
+                            self.export_cancel = Some(cancel.clone());
                             self.export_label = Some("Экспорт аудио...".to_string());
                             self.status = None;
                             let ctx_clone = ctx.clone();
                             std::thread::spawn(move || {
-                                let res = audio::run_audio_export(&job, prog).map(|saved_path| {
+                                let res = audio::run_audio_export(&job, prog, cancel).map(|saved_path| {
                                     ExportOutcome {
                                         saved_path,
                                         deleted_original: None,
@@ -1311,6 +1361,9 @@ impl eframe::App for KadrApp {
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        if let Some(cancel) = &self.export_cancel {
+            cancel.cancel();
+        }
         self.video.stop_playback();
         self.audio.stop_playback();
     }

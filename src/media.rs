@@ -831,12 +831,59 @@ pub fn detect_hw_h264_encoder() -> Option<&'static str> {
     })
 }
 
+#[derive(Clone, Default)]
+pub struct ExportCancel {
+    cancelled: Arc<AtomicBool>,
+    active_child: Arc<Mutex<Option<Child>>>,
+}
+
+impl ExportCancel {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn is_cancelled(&self) -> bool {
+        self.cancelled.load(Ordering::SeqCst)
+    }
+
+    pub fn cancel(&self) {
+        self.cancelled.store(true, Ordering::SeqCst);
+        self.kill_active();
+    }
+
+    fn set_active(&self, child: Child) {
+        if let Ok(mut guard) = self.active_child.lock() {
+            *guard = Some(child);
+        }
+        if self.is_cancelled() {
+            self.kill_active();
+        }
+    }
+
+    fn take_active(&self) -> Option<Child> {
+        self.active_child.lock().ok().and_then(|mut g| g.take())
+    }
+
+    fn kill_active(&self) {
+        if let Ok(mut guard) = self.active_child.lock() {
+            if let Some(c) = guard.as_mut() {
+                let _ = c.kill();
+            }
+        }
+    }
+}
+
 pub fn execute_ffmpeg_with_progress(
     mut cmd: Command,
     out: &Path,
     total_secs: f64,
     progress: Arc<AtomicU32>,
+    cancel: &ExportCancel,
 ) -> Result<PathBuf, String> {
+    if cancel.is_cancelled() {
+        return Err("Экспорт отменён".to_string());
+    }
+
     cmd.args(["-progress", "pipe:1", "-nostats"]);
     cmd.arg(out);
     cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
@@ -853,9 +900,15 @@ pub fn execute_ffmpeg_with_progress(
         })
     });
 
-    if let Some(stdout) = child.stdout.take() {
+    let stdout_opt = child.stdout.take();
+    cancel.set_active(child);
+
+    if let Some(stdout) = stdout_opt {
         let reader = BufReader::new(stdout);
         for line in reader.lines().map_while(Result::ok) {
+            if cancel.is_cancelled() {
+                break;
+            }
             if let Some(val) = line.strip_prefix("out_time_us=") {
                 if let Ok(us) = val.trim().parse::<i64>() {
                     if us > 0 {
@@ -870,6 +923,9 @@ pub fn execute_ffmpeg_with_progress(
         }
     }
 
+    let mut child = cancel
+        .take_active()
+        .ok_or_else(|| "Ошибка ожидания ffmpeg".to_string())?;
     let status = child
         .wait()
         .map_err(|e| format!("Ошибка ожидания ffmpeg: {}", e))?;
@@ -877,6 +933,11 @@ pub fn execute_ffmpeg_with_progress(
     let stderr_text = stderr_handle
         .and_then(|h| h.join().ok())
         .unwrap_or_default();
+
+    if cancel.is_cancelled() {
+        let _ = std::fs::remove_file(out);
+        return Err("Экспорт отменён".to_string());
+    }
 
     if !status.success() {
         let last_line = stderr_text
@@ -904,7 +965,13 @@ pub fn spawn_live_audio_stream(
 
 #[cfg(test)]
 mod tests {
-    use super::{finalize_temp_replace, is_same_file, temp_output_path};
+    use super::{
+        execute_ffmpeg_with_progress, finalize_temp_replace, hidden_command, is_same_file,
+        temp_output_path, ExportCancel,
+    };
+    use std::sync::atomic::AtomicU32;
+    use std::sync::Arc;
+    use std::time::{Duration, Instant};
 
     #[test]
     fn same_file_and_temp_replace_workflow() {
@@ -932,6 +999,50 @@ mod tests {
 
         let backup = temp_output_path(&dest).with_extension("kadr_bak");
         assert!(!backup.exists());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn export_cancel_kills_ffmpeg_and_cleans_partial_file() {
+        let dir = std::env::temp_dir().join(format!("kadr_cancel_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create temp test dir");
+
+        let out = dir.join("cancelled.mp4");
+        let mut cmd = hidden_command("ffmpeg");
+        cmd.args([
+            "-v",
+            "error",
+            "-y",
+            "-f",
+            "lavfi",
+            "-i",
+            "color=c=black:s=64x64:d=30",
+            "-c:v",
+            "libx264",
+        ]);
+
+        let cancel = ExportCancel::new();
+        let cancel_clone = cancel.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(200));
+            cancel_clone.cancel();
+        });
+
+        let prog = Arc::new(AtomicU32::new(0.0_f32.to_bits()));
+        let started = Instant::now();
+        let res = execute_ffmpeg_with_progress(cmd, &out, 30.0, prog, &cancel);
+        let elapsed = started.elapsed();
+
+        assert!(res.is_err(), "expected cancellation error");
+        assert!(cancel.is_cancelled());
+        assert!(
+            elapsed < Duration::from_secs(5),
+            "cancel took too long: {:?}",
+            elapsed
+        );
+        assert!(!out.exists(), "partial output file should be removed");
 
         let _ = std::fs::remove_dir_all(&dir);
     }
